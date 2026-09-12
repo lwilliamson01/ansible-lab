@@ -1,0 +1,30 @@
+- name: vCenter Info
+  hosts: localhost
+  gather_facts: false
+  collections:
+    - community.vmware
+  tasks:
+    - name: Get all VMs
+      community.vmware.vmware_vm_info:
+        hostname: "{{ vcenter_hostname }}"
+        username: "{{ vcenter_username }}"
+        password: "{{ vcenter_password }}"
+        validate_certs: false
+      register: vm_info
+
+    - name: Show all VMs
+      debug:
+        msg: "{{ item.guest_name }} - {{ item.power_state }}"
+      loop: "{{ vm_info.virtual_machines }}"
+
+    - name: Get all ESXi hosts
+      community.vmware.vmware_host_facts:
+        hostname: "{{ vcenter_hostname }}"
+        username: "{{ vcenter_username }}"
+        password: "{{ vcenter_password }}"
+        validate_certs: false
+      register: host_facts
+
+    - name: Show ESXi host info
+      debug:
+        var: host_facts
