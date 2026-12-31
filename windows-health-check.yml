@@ -1,0 +1,82 @@
+---
+# Health check for the Windows 11 VM. It only reads: nothing is changed,
+# installed, removed or restarted.
+#
+# Run it before and after a tune-up to compare.
+
+- name: Check the health of the Windows VM
+  hosts: "{{ windows_host | default('dell-computer') }}"
+  gather_facts: false
+
+  tasks:
+    - name: Collect the health report
+      ansible.windows.win_powershell:
+        script: |
+          $ErrorActionPreference = 'SilentlyContinue'
+          function Section($name) { "`n=== $name ===" }
+
+          Section 'System'
+          $os = Get-CimInstance Win32_OperatingSystem
+          "{0} build {1}" -f $os.Caption, $os.BuildNumber
+          "Up since: {0}" -f $os.LastBootUpTime
+          "Memory: {0:N1} GB total, {1:N1} GB free" -f ($os.TotalVisibleMemorySize/1MB), ($os.FreePhysicalMemory/1MB)
+          $page = Get-CimInstance Win32_PageFileUsage
+          "Page file: {0} MB used of {1} MB, peak {2} MB" -f $page.CurrentUsage, $page.AllocatedBaseSize, $page.PeakUsage
+          "Power plan: " + (powercfg /getactivescheme)
+
+          Section 'Load over 15 seconds'
+          $paths = '\Processor(_Total)\% Processor Time',
+                   '\Memory\Pages/sec',
+                   '\PhysicalDisk(_Total)\Avg. Disk sec/Read',
+                   '\PhysicalDisk(_Total)\Avg. Disk sec/Write',
+                   '\PhysicalDisk(_Total)\Current Disk Queue Length'
+          (Get-Counter $paths -SampleInterval 3 -MaxSamples 5).CounterSamples |
+            Group-Object Path | ForEach-Object {
+              '{0} = {1:N4}' -f ($_.Name -replace '^\\\\[^\\]+', ''), ($_.Group | Measure-Object CookedValue -Average).Average
+            }
+
+          Section 'Top programs by memory'
+          Get-Process | Group-Object ProcessName | ForEach-Object {
+            [pscustomobject]@{ Name = $_.Name; Count = $_.Count; MB = [int](($_.Group | Measure-Object WorkingSet64 -Sum).Sum/1MB) }
+          } | Sort-Object MB -Descending | Select-Object -First 15 | Format-Table -AutoSize | Out-String
+
+          Section 'Top programs by total CPU seconds'
+          Get-Process | Sort-Object CPU -Descending | Select-Object -First 12 ProcessName, @{n='CPUs';e={[int]$_.CPU}} | Format-Table -AutoSize | Out-String
+
+          Section 'Drives'
+          Get-Volume | Where-Object DriveLetter | Select-Object DriveLetter, FileSystemLabel, HealthStatus,
+            @{n='SizeGB';e={[int]($_.Size/1GB)}}, @{n='FreeGB';e={[int]($_.SizeRemaining/1GB)}} | Format-Table -AutoSize | Out-String
+
+          Section 'Startup programs'
+          Get-CimInstance Win32_StartupCommand | Select-Object Name, Location | Format-Table -AutoSize | Out-String
+
+          Section 'Automatic services that are not from Windows'
+          Get-CimInstance Win32_Service -Filter "StartMode='Auto'" |
+            Where-Object { $_.PathName -notmatch '\\Windows\\' } |
+            Select-Object Name, State | Format-Table -AutoSize | Out-String
+
+          Section 'Display adapters and problem devices'
+          Get-CimInstance Win32_VideoController | Select-Object Name, DriverVersion, Status | Format-Table -AutoSize | Out-String
+          Get-PnpDevice | Where-Object { $_.Status -eq 'Error' } | Select-Object Class, FriendlyName | Format-Table -AutoSize | Out-String
+
+          Section 'NVIDIA leftovers and VMware Tools'
+          Get-ItemProperty 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' |
+            Where-Object DisplayName -match 'NVIDIA|VMware Tools' |
+            Select-Object DisplayName, DisplayVersion | Format-Table -AutoSize | Out-String
+
+          Section 'Antivirus'
+          Get-MpComputerStatus | Select-Object RealTimeProtectionEnabled, AntivirusSignatureLastUpdated, QuickScanEndTime | Format-List | Out-String
+
+          Section 'Restart pending'
+          (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') -or
+          (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired')
+
+          Section 'Critical and error events in the last 7 days'
+          Get-WinEvent -FilterHashtable @{ LogName='System','Application'; Level=1,2; StartTime=(Get-Date).AddDays(-7) } |
+            Group-Object ProviderName, Id | Sort-Object Count -Descending | Select-Object -First 15 Count, Name | Format-Table -AutoSize | Out-String
+      register: report
+      changed_when: false
+
+    - name: Show the report
+      ansible.builtin.debug:
+        msg: "{{ (report.output | join('\n')).split('\n') | map('trim', '\r') | select | list }}"
