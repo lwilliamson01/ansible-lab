@@ -1,0 +1,285 @@
+---
+# Weekly maintenance for the local LLM server (Ollama + Open WebUI + NVIDIA GPU).
+#
+# What it does, in order:
+#   1. Confirms the GPU works before touching anything
+#   2. Backs up Open WebUI (accounts, chats, settings) and keeps the last few copies
+#   3. Updates Rocky (the NVIDIA driver stays pinned by dnf versionlock)
+#   4. Refuses to reboot unless the NVIDIA driver is built for the newest kernel
+#   5. Updates Ollama and Open WebUI
+#   6. Tests the GPU, the model and the chat page, and fails loudly if any is broken
+#
+# Run it by hand the first time and watch it before putting it on a schedule.
+
+- name: Maintain the local LLM server
+  hosts: "{{ llm_host | default('rocky-node2') }}"
+  become: true
+  gather_facts: true
+
+  vars:
+    model: "gemma4:12b"
+    webui_image: "ghcr.io/open-webui/open-webui:main"
+    backup_dir: /var/backups/open-webui
+    backups_to_keep: 4
+    # Optional NFS share for a second copy, e.g. "10.16.38.50:/llm-backup". Empty = skip.
+    nas_export: ""
+    nas_mount: /mnt/llm-nas
+    update_ollama: true
+    update_webui: true
+    allow_reboot: true
+    # The loaded model uses about 9300 MiB. Well under this means it is not on the GPU.
+    min_gpu_mib: 5000
+
+  tasks:
+    # ---------- 1. Check before changing anything ----------
+    - name: Confirm the GPU is working
+      ansible.builtin.command: nvidia-smi --query-gpu=name,driver_version --format=csv,noheader
+      register: gpu_before
+      changed_when: false
+
+    - name: Read the NVIDIA driver version lock
+      ansible.builtin.command: dnf4 versionlock list
+      register: locks
+      changed_when: false
+
+    - name: Stop if the NVIDIA driver is not locked
+      ansible.builtin.assert:
+        that: "'kmod-nvidia-latest-dkms' in locks.stdout"
+        fail_msg: "The NVIDIA driver is not version-locked. An update could install a driver that drops this card."
+
+    # ---------- 2. Back up Open WebUI ----------
+    - name: Create the backup folder
+      ansible.builtin.file:
+        path: "{{ backup_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Back up Open WebUI data
+      block:
+        - name: Stop Open WebUI so the backup is consistent
+          ansible.builtin.systemd_service:
+            name: open-webui
+            state: stopped
+
+        - name: Export the Open WebUI volume
+          ansible.builtin.command: >-
+            podman volume export open-webui
+            --output {{ backup_dir }}/open-webui-{{ ansible_facts['date_time']['iso8601_basic_short'] }}.tar
+          changed_when: true
+      always:
+        - name: Start Open WebUI again
+          ansible.builtin.systemd_service:
+            name: open-webui
+            state: started
+
+    - name: List existing backups
+      ansible.builtin.find:
+        paths: "{{ backup_dir }}"
+        patterns: "open-webui-*.tar"
+      register: backups
+
+    - name: Remove old backups
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: absent
+      loop: "{{ (backups.files | sort(attribute='mtime', reverse=true))[backups_to_keep:] }}"
+      loop_control:
+        label: "{{ item.path }}"
+
+    - name: Copy the backups to the NAS
+      when: nas_export | length > 0
+      block:
+        - name: Install the NFS client
+          ansible.builtin.dnf:
+            name: nfs-utils
+            state: present
+
+        - name: Create the NAS mount point
+          ansible.builtin.file:
+            path: "{{ nas_mount }}"
+            state: directory
+            mode: "0700"
+
+        - name: Mount the NAS share
+          ansible.builtin.command: "mount -t nfs -o soft,timeo=100 {{ nas_export }} {{ nas_mount }}"
+          changed_when: false
+
+        - name: Copy new backups and drop ones already removed here
+          ansible.builtin.shell: |
+            set -e
+            mkdir -p {{ nas_mount }}/open-webui
+            cp -u {{ backup_dir }}/open-webui-*.tar {{ nas_mount }}/open-webui/
+            cd {{ nas_mount }}/open-webui
+            for f in open-webui-*.tar; do
+              [ -e "{{ backup_dir }}/$f" ] || rm -f -- "$f"
+            done
+          changed_when: true
+      always:
+        - name: Unmount the NAS share
+          ansible.builtin.command: "umount {{ nas_mount }}"
+          register: nas_umount
+          changed_when: false
+          failed_when: false
+
+    # ---------- 3. Update Rocky ----------
+    - name: Make sure the packages the driver build needs are present
+      ansible.builtin.dnf:
+        name:
+          - kernel-devel-matched
+          - kernel-headers
+          - dnf-plugins-core
+        state: present
+
+    - name: Install all Rocky updates
+      ansible.builtin.dnf:
+        name: "*"
+        state: latest
+
+    # ---------- 4. Reboot only if it is safe ----------
+    - name: Find the kernel that will boot next
+      ansible.builtin.command: grubby --default-kernel
+      register: default_kernel
+      changed_when: false
+
+    - name: Build the NVIDIA driver for that kernel if needed
+      ansible.builtin.command: "dkms autoinstall -k {{ next_kernel }}"
+      vars:
+        next_kernel: "{{ default_kernel.stdout | basename | regex_replace('^vmlinuz-', '') }}"
+      changed_when: false
+
+    - name: Read the driver build status
+      ansible.builtin.command: dkms status
+      register: dkms_status
+      changed_when: false
+
+    - name: Read the boot options for that kernel
+      ansible.builtin.command: "grubby --info={{ default_kernel.stdout }}"
+      register: boot_info
+      changed_when: false
+
+    - name: Stop before rebooting if the driver or boot options are not ready
+      ansible.builtin.assert:
+        that:
+          - dkms_status.stdout is search('nvidia/[^\n]*' ~ (next_kernel | regex_escape) ~ '[^\n]*installed')
+          - "'blacklist=nouveau' in boot_info.stdout"
+        fail_msg: >-
+          Not rebooting. Either the NVIDIA driver is not built for {{ next_kernel }}
+          or nouveau is not blocked on it, so the server could come back without its GPU.
+      vars:
+        next_kernel: "{{ default_kernel.stdout | basename | regex_replace('^vmlinuz-', '') }}"
+
+    - name: Check whether a reboot is needed
+      ansible.builtin.command: dnf needs-restarting -r
+      register: needs_reboot
+      changed_when: false
+      failed_when: needs_reboot.rc not in [0, 1]
+
+    - name: Reboot if needed
+      ansible.builtin.reboot:
+        reboot_timeout: 900
+      when:
+        - allow_reboot | bool
+        - needs_reboot.rc == 1
+
+    # ---------- 5. Update Ollama and Open WebUI ----------
+    - name: Read the installed Ollama version
+      ansible.builtin.uri:
+        url: http://127.0.0.1:11434/api/version
+      register: ollama_installed
+      retries: 12
+      delay: 5
+      until: ollama_installed.status == 200
+
+    - name: Look up the latest Ollama release
+      ansible.builtin.uri:
+        url: https://api.github.com/repos/ollama/ollama/releases/latest
+      register: ollama_latest
+      when: update_ollama | bool
+
+    - name: Update Ollama
+      when:
+        - update_ollama | bool
+        - ollama_latest.json.tag_name | regex_replace('^v', '') != ollama_installed.json.version
+      block:
+        - name: Download the official Ollama installer
+          ansible.builtin.get_url:
+            url: https://ollama.com/install.sh
+            dest: /root/ollama-install.sh
+            mode: "0700"
+            force: true
+
+        - name: Run the Ollama installer
+          ansible.builtin.command: sh /root/ollama-install.sh
+          environment:
+            OLLAMA_VERSION: "{{ ollama_latest.json.tag_name | regex_replace('^v', '') }}"
+          changed_when: true
+
+        - name: Restart Ollama
+          ansible.builtin.systemd_service:
+            name: ollama
+            state: restarted
+            daemon_reload: true
+
+    - name: Download the newest Open WebUI image
+      ansible.builtin.command: "podman pull --quiet {{ webui_image }}"
+      register: webui_pull
+      changed_when: false
+      when: update_webui | bool
+
+    - name: Restart Open WebUI on the newest image
+      ansible.builtin.systemd_service:
+        name: open-webui
+        state: restarted
+      when: update_webui | bool
+
+    # ---------- 6. Prove it all still works ----------
+    - name: Ask the model a test question (the first load can take minutes)
+      ansible.builtin.uri:
+        url: http://127.0.0.1:11434/api/generate
+        method: POST
+        body_format: json
+        body:
+          model: "{{ model }}"
+          prompt: "Reply with the single word OK."
+          stream: false
+          think: false
+        timeout: 600
+      register: model_test
+      retries: 5
+      delay: 10
+      until: model_test.status == 200
+
+    - name: Read GPU memory in use
+      ansible.builtin.command: nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+      register: gpu_memory
+      changed_when: false
+
+    - name: Confirm the model is on the GPU
+      ansible.builtin.assert:
+        that: gpu_memory.stdout | trim | int > min_gpu_mib
+        fail_msg: >-
+          The model answered but is not on the GPU. The Ollama version before this
+          run was {{ ollama_installed.json.version }}, in case it needs to go back.
+
+    - name: Confirm the chat page is up
+      ansible.builtin.uri:
+        url: http://127.0.0.1:8080/health
+      register: webui_health
+      retries: 30
+      delay: 10
+      until: webui_health.status == 200
+
+    - name: Remove unused container images
+      ansible.builtin.command: podman image prune --force
+      changed_when: false
+
+    - name: Summary
+      ansible.builtin.debug:
+        msg:
+          - "GPU: {{ gpu_before.stdout }}"
+          - "GPU memory in use: {{ gpu_memory.stdout | trim }} MiB"
+          - "Ollama before this run: {{ ollama_installed.json.version }}"
+          - "Model test: passed"
+          - "Chat page: up"
