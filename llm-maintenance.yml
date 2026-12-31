@@ -9,6 +9,8 @@
 #   5. Updates Ollama and Open WebUI
 #   6. Tests the GPU, the model and the chat page, and fails loudly if any is broken
 #
+# If the NAS is offline, the updates still run and the job fails at the very end.
+#
 # Run it by hand the first time and watch it before putting it on a schedule.
 
 - name: Maintain the local LLM server
@@ -116,6 +118,10 @@
               [ -e "{{ backup_dir }}/$f" ] || rm -f -- "$f"
             done
           changed_when: true
+      rescue:
+        - name: Remember that the NAS copy failed and carry on
+          ansible.builtin.set_fact:
+            nas_copy_failed: true
       always:
         - name: Unmount the NAS share
           ansible.builtin.command: "umount {{ nas_mount }}"
@@ -283,3 +289,10 @@
           - "Ollama before this run: {{ ollama_installed.json.version }}"
           - "Model test: passed"
           - "Chat page: up"
+          - "NAS copy: {{ 'FAILED' if nas_copy_failed | default(false) else ('done' if nas_export | length > 0 else 'not set up') }}"
+
+    # Everything else is finished by now. Fail here so the missed copy still sends an alert.
+    - name: Report a failed NAS copy
+      ansible.builtin.fail:
+        msg: "Updates finished, but the backup was not copied to {{ nas_export }}. Check that the NAS is on."
+      when: nas_copy_failed | default(false)
